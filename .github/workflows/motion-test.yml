@@ -1,0 +1,162 @@
+name: Public Motion CPU compatibility test (not a release)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/motion-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  motion:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check host and install missing tools
+        shell: bash
+        run: |
+          free -h
+          df -h /tmp
+          if ! command -v ffmpeg || ! command -v ffprobe || ! command -v ninja || [ ! -x /usr/bin/time ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg ninja-build time
+          fi
+          for tool in ffmpeg ffprobe ninja git cmake curl python3 timeout; do
+            command -v "$tool"
+          done
+          test -x /usr/bin/time
+      - name: Real experimental Motion CPU inference
+        timeout-minutes: 35
+        shell: bash
+        run: |
+          #!/usr/bin/env bash
+          # Real, optional internal CPU-only motion smoke test; no user photo and no paid service.
+          set -euo pipefail
+          OUT=/tmp/sire-motion-report
+          mkdir -p "$OUT"
+          # Keep a report even if the free runner cannot safely start the model.
+          check_ram(){
+            local stage="$1" ram
+            ram=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+            [[ "$ram" =~ ^[0-9]+$ ]] || { echo "Cannot read MemAvailable" >&2; return 1; }
+            printf "%s: available=%s KiB; required=7340032 KiB\n" "$stage" "$ram" | tee -a "$OUT/memory-preflight.txt"
+            if (( ram < 7340032 )); then
+              echo "Motion not tested: less than 7 GiB available ($stage). No limit lowered." | tee -a "$OUT/memory-preflight.txt" >&2
+              return 1
+            fi
+          }
+          check_ram before_build
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
+          for bin in git cmake ninja curl python3 ffmpeg ffprobe timeout; do command -v "$bin" >/dev/null; done
+          # Fail early instead of exhausting the runner.
+          FREE=$(df -PB1 "$WORK" | awk 'NR==2 {print $4}')
+          [ "$FREE" -ge 9000000000 ] || { echo 'Less than 9 GB free disk; skipping unsafe test' >&2; exit 1; }
+          COMMIT=d95062737e4bd72060595220c5545cce1b049af9
+          ENGINE="$WORK/engine"
+          git init "$ENGINE"
+          git -C "$ENGINE" remote add origin https://github.com/leejet/stable-diffusion.cpp.git
+          git -C "$ENGINE" fetch --depth 1 origin "$COMMIT"
+          git -C "$ENGINE" checkout --detach FETCH_HEAD
+          test "$(git -C "$ENGINE" rev-parse HEAD)" = "$COMMIT"
+          git -C "$ENGINE" submodule update --init --recursive --depth 1
+          cmake -S "$ENGINE" -B "$ENGINE/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DSD_BUILD_SHARED_LIBS=OFF -DSD_BUILD_SHARED_GGML_LIB=OFF -DSD_BUILD_EXAMPLES=ON -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_BACKEND_DL=OFF -DSD_OPENCL=OFF -DSD_VULKAN=OFF -DSD_CUDA=OFF
+          cmake --build "$ENGINE/build" --target sd-cli --parallel 2
+          BIN="$ENGINE/build/bin/sd-cli"
+          test -x "$BIN"
+          "$BIN" --help > "$OUT/engine-help.txt" 2>&1 || true
+          for flag in --mmap --vae-tiling --video-frames; do
+            grep -Fq -- "$flag" "$OUT/engine-help.txt" || { echo "Required engine option missing: $flag" >&2; exit 1; }
+          done
+          check_ram before_download
+          mkdir -p "$WORK/models"
+          fetch(){ local url=$1 file=$2 sha=$3; curl --fail --location --retry 1 --connect-timeout 20 --max-time 480 "$url" -o "$WORK/models/$file"; printf '%s  %s\n' "$sha" "$WORK/models/$file" | sha256sum --check --strict; }
+          fetch https://huggingface.co/calcuis/wan-gguf/resolve/main/wan2.1-v4-vace-1.3b-q4_0.gguf wan2.1-v4-vace-1.3b-q4_0.gguf dd87b3ad9c6983122f9f660951c6bd07adbece0ea7fafd510c914f7c3e215815
+          fetch https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q3_K_S.gguf umt5-xxl-encoder-Q3_K_S.gguf f64f8d6dc4d8a24276df69d0ccea789aae686f7417950a41e6568c30cb478a5c
+          fetch https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors wan_2.1_vae.safetensors 2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b
+          check_ram before_inference
+          # Standalone public compatibility test; no SIRE AI app sources or private data.
+          python3 - "$BIN" "$WORK/models" "$OUT" <<'PYTEST'
+          import os, sys, time, signal, subprocess, pathlib, struct, zlib
+          engine, model_dir, report = map(pathlib.Path, sys.argv[1:])
+          size = 192
+          # Create a synthetic red ball on white; no uploaded photo is used.
+          pixels = bytearray()
+          for y in range(size):
+              pixels.append(0)
+              for x in range(size):
+                  if (x-96)**2 + (y-88)**2 <= 41**2:
+                      pixels.extend((215,20,35))
+                  elif ((x-94)/42)**2 + ((y-136)/9)**2 <= 1:
+                      pixels.extend((210,210,210))
+                  else:
+                      pixels.extend((255,255,255))
+          def chunk(kind, data):
+              return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
+          image=report/'input.png'
+          image.write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',size,size,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(pixels))+chunk(b'IEND',b''))
+          def available():
+              for line in pathlib.Path('/proc/meminfo').read_text().splitlines():
+                  if line.startswith('MemAvailable:'):
+                      return int(line.split()[1])
+              raise RuntimeError('MemAvailable missing')
+          if available()<7*1024*1024:
+              raise RuntimeError('Less than 7 GiB available before inference; no limit lowered')
+          cmd=['/usr/bin/time','-v','-o',str(report/'resource-usage.txt'),'timeout','--kill-after=5s','300s',str(engine),'-M','vid_gen','--diffusion-model',str(model_dir/'wan2.1-v4-vace-1.3b-q4_0.gguf'),'--t5xxl',str(model_dir/'umt5-xxl-encoder-Q3_K_S.gguf'),'--vae',str(model_dir/'wan_2.1_vae.safetensors'),'-i',str(image),'-p','A red ball slowly rolling from left to right on a white table, stationary camera','-W','192','-H','192','--video-frames','5','--fps','8','--steps','4','--cfg-scale','3.5','--sampling-method','euler','--diffusion-fa','--offload-to-cpu','--mmap','--vae-tiling','-t','2','--seed','42','--output-begin-idx','0','-o',str(report/'frame_%03d.png')]
+          minimum=available()
+          started=time.monotonic()
+          with (report/'native.log').open('w') as log:
+              proc=subprocess.Popen(cmd,cwd=report,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+              try:
+                  while proc.poll() is None:
+                      current=available(); minimum=min(minimum,current)
+                      if current<2*1024*1024:
+                          raise RuntimeError('Host RAM reserve below 2 GiB; stopping inference')
+                      if time.monotonic()-started>310:
+                          raise RuntimeError('Inference exceeded time limit')
+                      time.sleep(.25)
+                  if proc.returncode!=0:
+                      raise RuntimeError(f'Motion engine exited with code {proc.returncode}; inspect native.log')
+              finally:
+                  if proc.poll() is None:
+                      try: os.killpg(proc.pid,signal.SIGKILL)
+                      except ProcessLookupError: pass
+                      proc.wait()
+                  (report/'memory-during-run.txt').write_text(f'Minimum observed MemAvailable (KiB): {minimum}\nWall time (s): {time.monotonic()-started:.2f}\n')
+          frames=sorted(report.glob('frame_*.png'))
+          if [p.name for p in frames]!=[f'frame_{i:03d}.png' for i in range(5)]:
+              raise RuntimeError(f'Expected five sequential output frames, got {[p.name for p in frames]}')
+          for frame in frames:
+              header=frame.read_bytes()[:24]
+              if len(header)!=24 or header[:8]!=b'\x89PNG\r\n\x1a\n' or struct.unpack('>II',header[16:24])!=(192,192):
+                  raise RuntimeError(f'Invalid frame dimensions: {frame.name}')
+          PYTEST
+          ffmpeg -v error -threads 2 -framerate 8 -start_number 0 -i "$OUT/frame_%03d.png" -frames:v 5 -f framemd5 "$OUT/frame-hashes.txt"
+          python3 - "$OUT" <<'PYFRAMES'
+          import pathlib,sys
+          out=pathlib.Path(sys.argv[1]); hashes=[l.split(',')[-1].strip() for l in (out/'frame-hashes.txt').read_text().splitlines() if l.strip() and not l.startswith('#')]
+          if len(hashes)!=5 or len(set(hashes))<2: raise RuntimeError('Expected five frames with actual pixel changes')
+          (out/'frame-report.txt').write_text('Native CPU host inference passed: 5 frames, 192x192, changing pixels. This does not establish semantic quality or Android compatibility.\n')
+          PYFRAMES
+          ffmpeg -v error -y -threads 2 -framerate 8 -start_number 0 -i "$OUT/frame_%03d.png" -frames:v 5 -c:v libx264 -threads 2 -pix_fmt yuv420p -movflags +faststart "$OUT/result.mp4"
+          ffmpeg -v error -y -threads 2 -filter_threads 1 -framerate 8 -start_number 0 -i "$OUT/frame_%03d.png" -frames:v 5 -loop 0 "$OUT/result.gif"
+          ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=codec_name,width,height,nb_read_frames -of default=nw=1 "$OUT/result.mp4" | tee "$OUT/mp4-report.txt"
+          grep -Fx 'codec_name=h264' "$OUT/mp4-report.txt"
+          grep -Fx 'width=192' "$OUT/mp4-report.txt"
+          grep -Fx 'height=192' "$OUT/mp4-report.txt"
+          grep -Fx 'nb_read_frames=5' "$OUT/mp4-report.txt"
+          cat "$OUT/frame-report.txt"
+      - name: Motion diagnosis
+        if: always()
+        shell: bash
+        run: |
+          echo '## Public Motion CPU compatibility test (not a release)' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Host only; no Android compatibility or hardware safety certification.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Job status: ${{ job.status }}' >> "$GITHUB_STEP_SUMMARY"
+          if [ -f /tmp/sire-motion-report/native.log ]; then tail -n 40 /tmp/sire-motion-report/native.log; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Motion-Diagnose
+          path: /tmp/sire-motion-report/
+          if-no-files-found: warn
+          retention-days: 3
